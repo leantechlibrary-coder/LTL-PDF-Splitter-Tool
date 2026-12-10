@@ -1,3 +1,15 @@
+## 販売・更新終了のお知らせ（2026年12月10日）
+
+本ツールの機能は、新しい「書証準備ツール」に統合します。
+v1.1.0 をもって、不具合修正・セキュリティ対応を含む本ツールの更新を終了します。
+
+引き続きお使いいただくことはできますが、今後見つかった不具合やセキュリティ上の問題は修正されません。
+「書証準備ツール」は近日公開予定です。
+
+これまでご利用いただき、誠にありがとうございました。
+
+---
+
 note紹介記事：https://note.com/leantechlibrary/n/n5ead4fe4a7f2
 
-ビルド版はMicrosoft storeで販売しています。https://apps.microsoft.com/detail/9mxkh33c9c12?hl=ja-JP&gl=JP
+Microsoft Store版：https://apps.microsoft.com/detail/9mxkh33c9c12?hl=ja-JP&gl=JP

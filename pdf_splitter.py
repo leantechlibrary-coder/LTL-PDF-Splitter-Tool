@@ -1,14 +1,215 @@
 import sys
 import os
+import logging
 from pathlib import Path
 import pymupdf  # PyMuPDF
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QScrollArea, QLabel, QFileDialog, QMessageBox,
-    QStatusBar, QFrame, QGridLayout, QSlider, QDialog, QTextEdit
+    QStatusBar, QFrame, QGridLayout, QSlider, QDialog, QTextEdit,
+    QProgressDialog
 )
-from PyQt6.QtCore import Qt, QSize
-from PyQt6.QtGui import QPixmap, QImage, QDragEnterEvent, QDropEvent, QFont
+from PyQt6.QtCore import Qt, QSize, QTimer, QUrl
+from PyQt6.QtGui import (
+    QPixmap, QImage, QDragEnterEvent, QDropEvent, QFont, QColor,
+    QDesktopServices
+)
+
+
+APP_VERSION = "1.1.0"
+
+logger = logging.getLogger("pdf_splitter")
+
+
+# ============================================================================
+# PDF処理（GUIに依存しない部分。tests/ から直接テストする）
+# ============================================================================
+
+# 入力の上限（細工されたPDFによるフリーズ・メモリ枯渇の防止）
+MAX_FILE_SIZE = 500 * 1024 * 1024   # 500MB
+PAGE_WARN_THRESHOLD = 1000          # これを超えたら読み込み前に確認
+MAX_PAGES = 10000                   # これを超えたら読み込まない
+
+# サムネイル描画を諦めるページ寸法（pt）
+MIN_PAGE_SIDE = 1.0
+MAX_PAGE_SIDE = 14400.0             # PDF仕様上のページ寸法の上限
+MAX_ASPECT_RATIO = 20.0
+
+# 分割後のPDFから取り除く注釈の種類（クリックで外部ファイル・メディアを開くもの）
+DANGEROUS_ANNOT_TYPES = {
+    pymupdf.PDF_ANNOT_FILE_ATTACHMENT,
+    pymupdf.PDF_ANNOT_SOUND,
+    pymupdf.PDF_ANNOT_MOVIE,
+    pymupdf.PDF_ANNOT_SCREEN,
+    pymupdf.PDF_ANNOT_RICH_MEDIA,
+}
+
+
+class PDFLoadError(Exception):
+    """利用者にそのまま見せてよい読み込みエラー"""
+
+
+def mupdf_version() -> str:
+    """同梱されているPyMuPDF / MuPDFのバージョン（脆弱性の追従確認用）"""
+    return f"PyMuPDF {pymupdf.VersionBind} / MuPDF {pymupdf.VersionFitz}"
+
+
+def open_pdf_document(file_path):
+    """信頼できないPDFを検証してから開く。
+
+    中身がPDFでないファイル（拡張子だけ .pdf のSVG・XPS等）、閲覧パスワード付き、
+    0ページ、大きすぎるファイルは PDFLoadError にする。
+    """
+    path = Path(file_path)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        raise PDFLoadError("ファイルを開けませんでした。")
+    if size > MAX_FILE_SIZE:
+        raise PDFLoadError(
+            f"ファイルが大きすぎます（上限 {MAX_FILE_SIZE // (1024 * 1024)}MB）。"
+        )
+
+    with open(path, "rb") as f:
+        head = f.read(1024)
+    if b"%PDF-" not in head:
+        raise PDFLoadError("PDFファイルではありません。")
+
+    try:
+        doc = pymupdf.open(path, filetype="pdf")
+    except Exception:
+        logger.exception("pymupdf.open failed")
+        raise PDFLoadError("PDFファイルが壊れているか、読み込めない形式です。")
+
+    if not doc.is_pdf:
+        doc.close()
+        raise PDFLoadError("PDFファイルではありません。")
+    if doc.needs_pass:
+        doc.close()
+        raise PDFLoadError(
+            "閲覧パスワードが設定されたPDFには対応していません。\n"
+            "事前にパスワードを解除してから開いてください。"
+        )
+    if doc.page_count == 0:
+        doc.close()
+        raise PDFLoadError("ページがありません。")
+    if doc.page_count > MAX_PAGES:
+        count = doc.page_count
+        doc.close()
+        raise PDFLoadError(
+            f"ページ数が多すぎます（{count}ページ。上限 {MAX_PAGES}ページ）。"
+        )
+    return doc
+
+
+def has_restrictions(doc) -> bool:
+    """オーナーパスワード（印刷・編集などの制限）が付いているか"""
+    return bool(doc.metadata.get("encryption"))
+
+
+def thumbnail_zoom(rect, size):
+    """サムネイルの倍率。異常な寸法のページは None（描画しない）"""
+    w, h = rect.width, rect.height
+    if (
+        w < MIN_PAGE_SIDE or h < MIN_PAGE_SIDE
+        or w > MAX_PAGE_SIDE or h > MAX_PAGE_SIDE
+        or max(w / h, h / w) > MAX_ASPECT_RATIO
+    ):
+        return None
+    # 幅だけでなく高さでも上限をかける
+    return min(size / w, size * 1.5 / h)
+
+
+def compute_ranges(selected_pages, page_count):
+    """分割の先頭ページ（0始まり）から (開始, 終了) の範囲リストを作る"""
+    ranges = []
+    start = 0
+    for page_num in sorted(set(selected_pages)):
+        if page_num <= 0 or page_num >= page_count:
+            continue
+        ranges.append((start, page_num - 1))
+        start = page_num
+    ranges.append((start, page_count - 1))
+    return ranges
+
+
+def make_output_dir(pdf_path) -> Path:
+    """出力先フォルダを作成（同名フォルダがある場合は連番を付与）"""
+    pdf_path = Path(pdf_path)
+    parent_dir = pdf_path.parent
+    base_name = pdf_path.stem
+    output_dir = parent_dir / f"{base_name}_分割"
+    counter = 2
+    while output_dir.exists():
+        output_dir = parent_dir / f"{base_name}_分割_{counter}"
+        counter += 1
+    output_dir.mkdir()
+    return output_dir
+
+
+def _has_action(doc, xref) -> bool:
+    for key in ("A", "AA"):
+        kind, _ = doc.xref_get_key(xref, key)
+        if kind != "null":
+            return True
+    return False
+
+
+def sanitize_document(doc):
+    """分割後のPDFから、クリック等で外部を開く仕掛けを取り除く。
+
+    通常の注釈（コメント・ハイライト等）は証拠の一部でありうるので残す。
+    """
+    for page in doc:
+        # ページを開いた時に動くアクション
+        if doc.xref_get_key(page.xref, "AA")[0] != "null":
+            doc.xref_set_key(page.xref, "AA", "null")
+        for annot in list(page.annots()):
+            if annot.type[0] in DANGEROUS_ANNOT_TYPES or _has_action(doc, annot.xref):
+                page.delete_annot(annot)
+        for widget in list(page.widgets()):
+            page.delete_widget(widget)
+
+
+def split_document(doc, ranges, output_dir, base_name):
+    """範囲ごとに新しいPDFを作って保存し、出力パスのリストを返す"""
+    output_dir = Path(output_dir)
+    output_files = []
+    for i, (start, end) in enumerate(ranges, 1):
+        output_path = output_dir / f"{base_name}_{i:03d}.pdf"
+        new_pdf = pymupdf.open()
+        try:
+            # リンク・フォームは引き継がない（分割でページ内リンクは壊れるため実害は無い）
+            new_pdf.insert_pdf(
+                doc, from_page=start, to_page=end, links=False, widgets=False
+            )
+            sanitize_document(new_pdf)
+            new_pdf.save(output_path, garbage=3, deflate=True)
+        finally:
+            new_pdf.close()
+        output_files.append(output_path)
+    return output_files
+
+
+def setup_logging():
+    """エラー詳細は画面ではなくログファイルに残す"""
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / ".local" / "state")
+    log_dir = Path(base) / "LeanTechLibrary" / "PDFSplitter"
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        handler = logging.FileHandler(log_dir / "pdf_splitter.log", encoding="utf-8")
+    except OSError:
+        handler = logging.NullHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    logger.info("start v%s (%s)", APP_VERSION, mupdf_version())
+    return log_dir
+
+
+# ============================================================================
+# GUI
+# ============================================================================
 
 
 class TextViewerDialog(QDialog):
@@ -53,6 +254,15 @@ class AboutDialog(QDialog):
         "誠にありがとうございます。\n\n"
         "本ツールは、訴訟・紛争案件における証拠整理業務を\n"
         "効率化するために開発された専用ツールです。\n\n\n"
+        "■ 販売・更新終了のお知らせ（2026年12月10日）\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "本ツールの機能は、新しい「書証準備ツール」に統合します。\n"
+        "本アップデートをもって、不具合修正・セキュリティ対応を含む\n"
+        "本ツールの更新を終了します。\n\n"
+        "引き続きお使いいただくことはできますが、今後見つかった不具合や\n"
+        "セキュリティ上の問題は修正されません。\n"
+        "「書証準備ツール」は近日公開予定です。\n\n"
+        "これまでご利用いただき、誠にありがとうございました。\n\n\n"
         "■ 収録ツール\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         "・PDF分割ツール\n"
@@ -91,7 +301,11 @@ class AboutDialog(QDialog):
         "■ ご注意事項\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         "・本ツールは現状有姿での提供となります\n"
-        "・パスワード保護されたPDFには対応していません\n"
+        "・閲覧パスワード付きのPDFには対応していません\n"
+        "・印刷・編集などの制限が付いたPDFを分割すると、分割後のファイルには\n"
+        "  制限が付きません（分割前に確認画面が出ます）\n"
+        "・分割後のファイルからは、リンク・フォーム・添付ファイル注釈など\n"
+        "  外部を開く仕掛けを取り除いています\n"
         "・重要なファイルは必ずバックアップを取ってからご使用ください\n\n\n"
         "■ 免責事項\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
@@ -182,8 +396,15 @@ class AboutDialog(QDialog):
         "A. 出力フォルダに「_分割_2」「_分割_3」と連番が付き、\n"
         "   前回の分割結果は上書きされません。\n\n"
         "Q. PDFにパスワードがかかっている場合は？\n"
-        "A. パスワード保護されたPDFには対応していません。\n"
+        "A. 閲覧パスワード付きのPDFには対応していません。\n"
         "   事前にパスワードを解除してから処理してください。\n"
+        "   印刷・編集の制限だけが付いたPDFは開けますが、分割後のファイルには\n"
+        "   制限が付きません。分割前に確認画面が表示されます。\n\n"
+        "Q. 分割後のPDFでリンクが消えています。\n"
+        "A. 安全のため、分割後のファイルからはリンク・フォーム・添付ファイル注釈を\n"
+        "   取り除いています。コメントやハイライトなどの注釈はそのまま残ります。\n\n"
+        "Q. 開けるPDFの上限は？\n"
+        "A. 500MB・10000ページまでです。1000ページを超える場合は確認画面が出ます。\n"
     )
 
     LICENSE_TEXT = (
@@ -240,7 +461,7 @@ class AboutDialog(QDialog):
         layout.setContentsMargins(20, 20, 20, 16)
         layout.setSpacing(12)
 
-        title_label = QLabel("PDF分割ツール v1.0")
+        title_label = QLabel(f"PDF分割ツール v{APP_VERSION}")
         title_label.setFont(QFont("Yu Gothic UI", 12, QFont.Weight.Bold))
         title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(title_label)
@@ -259,8 +480,13 @@ class AboutDialog(QDialog):
             "本ソフトウェアの使用により生じたいかなる損害についても、\n"
             "開発者は一切の責任を負いません。\n"
             "重要なファイルは必ずバックアップを取ってからご使用ください。\n\n"
+            "【お知らせ（2026年12月10日）】\n"
+            "本ツールの機能は、新しい「書証準備ツール」に統合します。\n"
+            "本アップデートをもって、不具合修正・セキュリティ対応を含む\n"
+            "更新を終了します。\n\n"
             "【開発・販売】\n"
             "Lean Tech Library\n\n"
+            f"【PDFエンジン】\n{mupdf_version()}\n\n"
             "ご使用前に操作説明書・READMEをご確認ください。"
         )
         layout.addWidget(about_text)
@@ -348,15 +574,13 @@ class ThumbnailWidget(QFrame):
         
     def mousePressEvent(self, event):
         """クリックで選択状態を切り替え"""
-        print(f"ページ {self.page_num + 1} がクリックされました")  # デバッグ用
         self.selected = not self.selected
-        print(f"選択状態: {self.selected}")  # デバッグ用
         self.update_style()
         self.main_window.update_status()
         
     def update_style(self):
         """選択状態に応じてスタイルを更新"""
-        from PyQt6.QtGui import QPalette, QColor
+        from PyQt6.QtGui import QPalette
         
         if self.selected:
             # 選択時：青い太枠と水色背景
@@ -384,7 +608,14 @@ class PDFSplitterWindow(QMainWindow):
         self.pdf_path = None
         self.pdf_document = None
         self.thumbnails = []
-        
+        self._busy = False
+
+        # スライダー操作が止まってから再描画するためのタイマー
+        self.reload_timer = QTimer(self)
+        self.reload_timer.setSingleShot(True)
+        self.reload_timer.setInterval(300)
+        self.reload_timer.timeout.connect(self.reload_pdf)
+
         self.init_ui()
         
     def init_ui(self):
@@ -529,68 +760,107 @@ class PDFSplitterWindow(QMainWindow):
         self.showMaximized()
         
     def on_slider_changed(self):
-        """スライダーが変更された時にラベルを更新し、PDFを再読み込み"""
-        # ラベルを更新
+        """スライダーが変更された時にラベルを更新し、少し待ってから再描画"""
         size = self.size_slider.value()
         columns = self.column_slider.value()
         self.size_value_label.setText(f"{size}px")
         self.column_value_label.setText(f"{columns}列")
-        
-        # PDFが読み込まれている場合は再読み込み
-        if self.pdf_path and self.pdf_document:
-            self.reload_pdf()
-    
+
+        # ドラッグ中に何度も全ページを描画しないよう、操作が止まってから再描画する
+        if self.pdf_document is not None:
+            self.reload_timer.start()
+
     def reload_pdf(self):
-        """現在のPDFを新しい設定で再読み込み"""
-        current_path = self.pdf_path
-        selected_pages = [t.page_num for t in self.thumbnails if t.selected]
-        
-        # サムネイルをクリア
+        """現在のPDFを新しい設定で再描画"""
+        if self.pdf_document is None or self._busy:
+            return
+        selected_pages = {t.page_num for t in self.thumbnails if t.selected}
+        if not self._build_thumbnails(selected_pages):
+            # 中止された場合は閉じる（中途半端な一覧を残さない）
+            self.reset_document()
+            self.status_bar.showMessage("表示を中止しました。PDFファイルを開いてください")
+            return
+        self.update_status()
+
+    def _set_busy(self, busy):
+        """読み込み中は他の操作（別PDFのドロップ等）を受け付けない"""
+        self._busy = busy
+        self.setAcceptDrops(not busy)
+        self.open_button.setEnabled(not busy)
+        self.size_slider.setEnabled(not busy)
+        self.column_slider.setEnabled(not busy)
+        has_doc = self.pdf_document is not None and not busy
+        self.split_button.setEnabled(has_doc)
+        self.clear_button.setEnabled(has_doc)
+
+    def _placeholder_pixmap(self, size):
+        pixmap = QPixmap(size, int(size * 1.4))
+        pixmap.fill(QColor("#EEEEEE"))
+        return pixmap
+
+    def _render_thumbnail(self, page, size):
+        zoom = thumbnail_zoom(page.rect, size)
+        if zoom is None:
+            logger.warning("page %d: abnormal size %s", page.number, page.rect)
+            return self._placeholder_pixmap(size)
+        try:
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+        except Exception:
+            logger.exception("page %d: render failed", page.number)
+            return self._placeholder_pixmap(size)
+        img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888)
+        return QPixmap.fromImage(img.copy())
+
+    def _remove_thumbnails(self):
         for thumbnail in self.thumbnails:
             self.thumbnail_layout.removeWidget(thumbnail)
             thumbnail.deleteLater()
         self.thumbnails.clear()
-        
-        # 新しい設定で再生成
+
+    def _build_thumbnails(self, selected_pages=()):
+        """サムネイルを作り直す。中止されたら False"""
+        self._remove_thumbnails()
+        doc = self.pdf_document
         size = self.size_slider.value()
         columns = self.column_slider.value()
-        
-        for page_num in range(self.pdf_document.page_count):
-            page = self.pdf_document[page_num]
-            
-            # 指定されたサイズでレンダリング
-            zoom = size / page.rect.width
-            mat = pymupdf.Matrix(zoom, zoom)
-            pix = page.get_pixmap(matrix=mat)
-            
-            # QPixmapに変換
-            img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888)
-            pixmap = QPixmap.fromImage(img)
-            
-            # サムネイルウィジェットを作成
-            thumbnail = ThumbnailWidget(page_num, pixmap, self)
-            
-            # 以前の選択状態を復元
-            if page_num in selected_pages:
-                thumbnail.selected = True
-                thumbnail.update_style()
-            
-            self.thumbnails.append(thumbnail)
-            
-            # グリッド配置
-            row = page_num // columns
-            col = page_num % columns
-            self.thumbnail_layout.addWidget(thumbnail, row, col)
-        
-        self.update_status()
-    
+        total = doc.page_count
+
+        progress = QProgressDialog("サムネイルを作成しています...", "中止", 0, total, self)
+        progress.setWindowTitle("読み込み中")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(500)
+        self._set_busy(True)
+        try:
+            for page_num in range(total):
+                if progress.wasCanceled():
+                    return False
+                pixmap = self._render_thumbnail(doc[page_num], size)
+                thumbnail = ThumbnailWidget(page_num, pixmap, self)
+                if page_num in selected_pages:
+                    thumbnail.selected = True
+                    thumbnail.update_style()
+                self.thumbnails.append(thumbnail)
+                self.thumbnail_layout.addWidget(thumbnail, page_num // columns, page_num % columns)
+
+                if (page_num + 1) % 10 == 0:
+                    progress.setValue(page_num + 1)
+                    self.status_bar.showMessage(f"読み込み中... {page_num + 1}/{total}ページ")
+                    QApplication.processEvents()
+            progress.setValue(total)
+            return True
+        finally:
+            progress.close()
+            self._set_busy(False)
+
     def dragEnterEvent(self, event: QDragEnterEvent):
         """ドラッグされたファイルを受け入れる"""
-        if event.mimeData().hasUrls():
+        if not self._busy and event.mimeData().hasUrls():
             event.acceptProposedAction()
-            
+
     def dropEvent(self, event: QDropEvent):
         """ドロップされたファイルを処理"""
+        if self._busy:
+            return
         urls = event.mimeData().urls()
         if urls:
             file_path = urls[0].toLocalFile()
@@ -598,77 +868,79 @@ class PDFSplitterWindow(QMainWindow):
                 self.load_pdf(file_path)
             else:
                 QMessageBox.warning(self, "エラー", "PDFファイルをドロップしてください")
-    
+
     def open_pdf(self):
         """PDFファイルを開く"""
+        if self._busy:
+            return
         file_path, _ = QFileDialog.getOpenFileName(
             self, "PDFファイルを選択", "", "PDF Files (*.pdf)"
         )
         if file_path:
             self.load_pdf(file_path)
-    
+
     def load_pdf(self, file_path):
-        """PDFを読み込んでサムネイルを表示"""
+        """PDFを検証して読み込み、サムネイルを表示"""
+        if self._busy:
+            return
+        self.reset_document()
+
         try:
-            # 既存のサムネイルをクリア
-            self.clear_thumbnails()
-            
-            # PDFを開く
-            self.pdf_path = file_path
-            self.pdf_document = pymupdf.open(file_path)
-            
-            self.status_bar.showMessage(f"読み込み中... {self.pdf_document.page_count}ページ")
-            QApplication.processEvents()
-            
-            # スライダーの値を取得
-            size = self.size_slider.value()
-            columns = self.column_slider.value()
-            
-            # サムネイルを生成
-            for page_num in range(self.pdf_document.page_count):
-                page = self.pdf_document[page_num]
-                
-                # 指定されたサイズでレンダリング
-                zoom = size / page.rect.width
-                mat = pymupdf.Matrix(zoom, zoom)
-                pix = page.get_pixmap(matrix=mat)
-                
-                # QPixmapに変換
-                img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888)
-                pixmap = QPixmap.fromImage(img)
-                
-                # サムネイルウィジェットを作成
-                thumbnail = ThumbnailWidget(page_num, pixmap, self)
-                self.thumbnails.append(thumbnail)
-                
-                # グリッド配置（行, 列を計算）
-                row = page_num // columns
-                col = page_num % columns
-                self.thumbnail_layout.addWidget(thumbnail, row, col)
-                
-                # 進行状況を更新
-                if (page_num + 1) % 10 == 0:
-                    self.status_bar.showMessage(f"読み込み中... {page_num + 1}/{self.pdf_document.page_count}ページ")
-                    QApplication.processEvents()
-            
-            self.split_button.setEnabled(True)
-            self.clear_button.setEnabled(True)
-            self.status_bar.showMessage(f"{Path(file_path).name} を読み込みました ({self.pdf_document.page_count}ページ)")
-            
-        except Exception as e:
-            QMessageBox.critical(self, "エラー", f"PDFの読み込みに失敗しました:\n{str(e)}")
-    
-    def clear_thumbnails(self):
-        """サムネイルをすべてクリア"""
-        for thumbnail in self.thumbnails:
-            self.thumbnail_layout.removeWidget(thumbnail)
-            thumbnail.deleteLater()
-        self.thumbnails.clear()
-        
-        if self.pdf_document:
+            doc = open_pdf_document(file_path)
+        except PDFLoadError as e:
+            QMessageBox.critical(self, "エラー", f"PDFを開けませんでした。\n\n{e}")
+            return
+        except Exception:
+            logger.exception("load failed")
+            QMessageBox.critical(
+                self, "エラー",
+                "PDFの読み込みに失敗しました。\nファイルが壊れていないか確認してください。"
+            )
+            return
+
+        if doc.page_count > PAGE_WARN_THRESHOLD:
+            reply = QMessageBox.question(
+                self, "確認",
+                f"{doc.page_count}ページあります。表示に時間がかかり、"
+                "メモリを多く使います。続けますか？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                doc.close()
+                return
+
+        self.pdf_document = doc
+        self.pdf_path = file_path
+        try:
+            completed = self._build_thumbnails()
+        except Exception:
+            logger.exception("thumbnail build failed")
+            self.reset_document()
+            QMessageBox.critical(
+                self, "エラー",
+                "PDFの読み込みに失敗しました。\nファイルが壊れていないか確認してください。"
+            )
+            return
+        if not completed:
+            self.reset_document()
+            self.status_bar.showMessage("読み込みを中止しました")
+            return
+
+        self.status_bar.showMessage(
+            f"{Path(file_path).name} を読み込みました ({doc.page_count}ページ)"
+        )
+
+    def reset_document(self):
+        """サムネイルと開いているPDFをすべて片付ける"""
+        self.reload_timer.stop()
+        self._remove_thumbnails()
+        if self.pdf_document is not None:
             self.pdf_document.close()
-            self.pdf_document = None
-    
+        self.pdf_document = None
+        self.pdf_path = None
+        self.split_button.setEnabled(False)
+        self.clear_button.setEnabled(False)
+
     def clear_selection(self):
         """選択をすべてクリア"""
         for thumbnail in self.thumbnails:
@@ -676,93 +948,71 @@ class PDFSplitterWindow(QMainWindow):
                 thumbnail.selected = False
                 thumbnail.update_style()
         self.update_status()
-    
+
     def update_status(self):
         """ステータスバーを更新"""
-        selected_pages = [t.page_num + 1 for t in self.thumbnails if t.selected]
+        if self.pdf_document is None:
+            return
+        selected_pages = sorted(t.page_num + 1 for t in self.thumbnails if t.selected)
         if selected_pages:
-            selected_pages.sort()
             self.status_bar.showMessage(f"選択中: {', '.join(map(str, selected_pages))}ページ目")
         else:
-            self.status_bar.showMessage(f"{Path(self.pdf_path).name} を読み込みました ({self.pdf_document.page_count}ページ)")
-    
+            self.status_bar.showMessage(
+                f"{Path(self.pdf_path).name} を読み込みました ({self.pdf_document.page_count}ページ)"
+            )
+
     def split_pdf(self):
         """PDFを分割"""
-        # 選択されたページを取得
-        selected_pages = sorted([t.page_num for t in self.thumbnails if t.selected])
-        
+        if self.pdf_document is None or self._busy:
+            return
+        selected_pages = sorted(t.page_num for t in self.thumbnails if t.selected)
+
         if not selected_pages:
             QMessageBox.warning(self, "警告", "分割ポイントを選択してください")
             return
-        
-        # 分割範囲を計算
-        ranges = []
-        start = 0
-        for page_num in selected_pages:
-            if page_num > start:
-                ranges.append((start, page_num - 1))
-            start = page_num
-        ranges.append((start, self.pdf_document.page_count - 1))
-        
+
+        ranges = compute_ranges(selected_pages, self.pdf_document.page_count)
+
         # 確認ダイアログ
         message = f"{len(ranges)}つのファイルに分割します。よろしいですか?\n\n"
         for i, (start, end) in enumerate(ranges, 1):
             message += f"ファイル{i}: {start + 1}〜{end + 1}ページ\n"
-        
+        if has_restrictions(self.pdf_document):
+            message += (
+                "\n【注意】このPDFには印刷・編集などの制限（セキュリティ設定）が"
+                "付いています。\n分割後のファイルには制限が付きません。\n"
+            )
+
         reply = QMessageBox.question(
             self, "確認", message,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
-        
         if reply != QMessageBox.StandardButton.Yes:
             return
-        
+
         try:
-            # 出力先フォルダを作成（同名フォルダがある場合は連番を付与）
-            parent_dir = Path(self.pdf_path).parent
-            base_name = Path(self.pdf_path).stem
-            output_dir = parent_dir / f"{base_name}_分割"
-            if output_dir.exists():
-                counter = 2
-                while True:
-                    output_dir = parent_dir / f"{base_name}_分割_{counter}"
-                    if not output_dir.exists():
-                        break
-                    counter += 1
-            output_dir.mkdir()
-            
-            # 分割実行
-            output_files = []
-            for i, (start, end) in enumerate(ranges, 1):
-                output_path = output_dir / f"{base_name}_{i:03d}.pdf"
-                
-                # 新しいPDFを作成
-                new_pdf = pymupdf.open()
-                new_pdf.insert_pdf(self.pdf_document, from_page=start, to_page=end)
-                new_pdf.save(output_path)
-                new_pdf.close()
-                
-                output_files.append(output_path)
-            
-            # 完了メッセージ
-            QMessageBox.information(
-                self, "完了",
-                f"{len(ranges)}個のファイルに分割しました"
+            output_dir = make_output_dir(self.pdf_path)
+            split_document(self.pdf_document, ranges, output_dir, Path(self.pdf_path).stem)
+        except PermissionError:
+            logger.exception("split failed (permission)")
+            QMessageBox.critical(
+                self, "エラー",
+                "分割に失敗しました。\n出力先フォルダに書き込めるか確認してください。"
             )
-            
-            # 出力フォルダを開く
-            if sys.platform == 'win32':
-                os.startfile(output_dir)
-            elif sys.platform == 'darwin':
-                os.system(f'open "{output_dir}"')
-            else:
-                os.system(f'xdg-open "{output_dir}"')
-            
-        except Exception as e:
-            QMessageBox.critical(self, "エラー", f"分割に失敗しました:\n{str(e)}")
+            return
+        except Exception:
+            logger.exception("split failed")
+            QMessageBox.critical(self, "エラー", "分割に失敗しました。")
+            return
+
+        QMessageBox.information(self, "完了", f"{len(ranges)}個のファイルに分割しました")
+
+        # 出力フォルダを開く（シェルを経由しない）
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(output_dir)))
 
 
 def main():
+    setup_logging()
     app = QApplication(sys.argv)
     window = PDFSplitterWindow()
     window.show()
