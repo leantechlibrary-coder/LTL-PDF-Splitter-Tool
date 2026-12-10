@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- {{...}} は build-msix.yml がリポジトリ変数（Settings → Secrets and variables → Actions → Variables）で置き換えます -->
+<!-- 二重波かっこの値は build-msix.yml がリポジトリ変数（Settings → Secrets and variables → Actions → Variables）で置き換えます -->
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
          xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"

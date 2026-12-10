@@ -101,7 +101,7 @@ jobs:
           $m = Get-Content msix\AppxManifest.xml -Raw -Encoding UTF8
           foreach ($k in $vals.Keys) { $m = $m.Replace("{{$k}}", [Security.SecurityElement]::Escape($vals[$k])) }
           $m = $m.Replace("{{VERSION}}", $env:MSIX_VERSION)
-          if ($m -match '\{\{') { throw "AppxManifest.xml に置き換えていない値があります" }
+          if ($m -match '\{\{[A-Z_]+\}\}') { throw "AppxManifest.xml に置き換えていない値があります" }
           [IO.File]::WriteAllText("$PWD\$root\AppxManifest.xml", $m, [Text.UTF8Encoding]::new($false))
 
       - name: Pack MSIX
