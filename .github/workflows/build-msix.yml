@@ -1,0 +1,124 @@
+name: Build MSIX
+
+on:
+  # Actions タブ →「Build MSIX」→「Run workflow」で手動実行
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "MSIXのバージョン（4桁。空欄ならアプリのAPP_VERSION + .0）"
+        required: false
+  # v1.1.0 のようなタグを push したときも実行
+  push:
+    tags: ["v*"]
+  # ビルド設定を変更したPRでも動作確認する
+  pull_request:
+    paths:
+      - ".github/workflows/build-msix.yml"
+      - "msix/**"
+      - "requirements.txt"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+      # Partner Center の「製品 ID（Product Identity）」の値をリポジトリ変数に登録する
+      IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+      PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+      PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
+      DISPLAY_NAME: ${{ vars.MSIX_DISPLAY_NAME }}
+      INPUT_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Decide version
+        shell: pwsh
+        run: |
+          $v = $env:INPUT_VERSION
+          if (-not $v) {
+            $app = python -c "import ast,sys;t=open('pdf_splitter.py',encoding='utf-8').read();print([n.value.value for n in ast.parse(t).body if isinstance(n,ast.Assign) and getattr(n.targets[0],'id','')=='APP_VERSION'][0])"
+            $v = "$app.0"
+          }
+          if ($v -notmatch '^\d+\.\d+\.\d+\.0$') { throw "バージョンは 1.1.0.0 のような4桁で、最後は0にしてください: $v" }
+          "MSIX_VERSION=$v" | Out-File -Append $env:GITHUB_ENV
+          Write-Host "MSIX version: $v"
+
+      - name: Build with PyInstaller (--onedir)
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --onedir --windowed --name PDFSplitter pdf_splitter.py
+          if (-not (Test-Path dist\PDFSplitter\PDFSplitter.exe)) { throw "PDFSplitter.exe がありません" }
+          if (-not (Test-Path dist\PDFSplitter\_internal)) { throw "_internal フォルダがありません" }
+
+      - name: Assemble package folder
+        shell: pwsh
+        run: |
+          $root = "pkg"
+          New-Item -ItemType Directory -Force "$root\VFS\ProgramFilesX64" | Out-Null
+          Copy-Item -Recurse dist\PDFSplitter "$root\VFS\ProgramFilesX64\PDFSplitter"
+
+          # アイコン：msix/Assets にあればそれを使い、無ければ仮アイコンを作る
+          New-Item -ItemType Directory -Force "$root\Assets" | Out-Null
+          if (Test-Path msix\Assets) { Copy-Item msix\Assets\*.png "$root\Assets\" }
+          $need = "Square150x150Logo.png","Square44x44Logo.png","StoreLogo.png","Wide310x150Logo.png"
+          $missing = $need | Where-Object { -not (Test-Path "$root\Assets\$_") }
+          if ($missing) {
+            Write-Host "::warning::msix/Assets に $($missing -join ', ') が無いため仮アイコンを使いました。Store提出前に本物の画像を入れてください。"
+            python -m pip install pillow
+            python msix\make_placeholder_assets.py "$root\Assets"
+          }
+
+          # Partner Center の値が未登録なら仮の値で作る（Storeには提出できない）
+          $vals = @{
+            IDENTITY_NAME = $env:IDENTITY_NAME; PUBLISHER = $env:PUBLISHER
+            PUBLISHER_DISPLAY_NAME = $env:PUBLISHER_DISPLAY_NAME; DISPLAY_NAME = $env:DISPLAY_NAME
+          }
+          $dummy = @{
+            IDENTITY_NAME = "LeanTechLibrary.PDFSplitter.Test"; PUBLISHER = "CN=LeanTechLibraryTest"
+            PUBLISHER_DISPLAY_NAME = "Lean Tech Library"; DISPLAY_NAME = "PDF分割ツール（テスト）"
+          }
+          foreach ($k in @($vals.Keys)) {
+            if (-not $vals[$k]) {
+              Write-Host "::warning::リポジトリ変数 MSIX_$k が未登録のため仮の値で作りました。このMSIXはStoreに提出できません。"
+              $vals[$k] = $dummy[$k]
+            }
+          }
+          $m = Get-Content msix\AppxManifest.xml -Raw -Encoding UTF8
+          foreach ($k in $vals.Keys) { $m = $m.Replace("{{$k}}", [Security.SecurityElement]::Escape($vals[$k])) }
+          $m = $m.Replace("{{VERSION}}", $env:MSIX_VERSION)
+          if ($m -match '\{\{') { throw "AppxManifest.xml に置き換えていない値があります" }
+          [IO.File]::WriteAllText("$PWD\$root\AppxManifest.xml", $m, [Text.UTF8Encoding]::new($false))
+
+      - name: Pack MSIX
+        shell: pwsh
+        run: |
+          $makeappx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe" |
+            Sort-Object FullName | Select-Object -Last 1
+          if (-not $makeappx) { throw "makeappx.exe が見つかりません" }
+          Write-Host "Using $($makeappx.FullName)"
+          New-Item -ItemType Directory -Force out | Out-Null
+          & $makeappx.FullName pack /o /d pkg /p "out\PDFSplitter_$($env:MSIX_VERSION)_x64.msix"
+          if ($LASTEXITCODE -ne 0) { throw "makeappx failed" }
+          python -c "import pymupdf; print('PyMuPDF', pymupdf.VersionBind, '/ MuPDF', pymupdf.VersionFitz)"
+          Get-FileHash out\*.msix -Algorithm SHA256 | Format-List
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: PDFSplitter-msix-${{ env.MSIX_VERSION }}
+          path: out/*.msix
+          if-no-files-found: error
