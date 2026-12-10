@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# 既定は読み取りのみ。書き込みが必要なジョブだけ個別に権限を付ける
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: "1"
+    steps:
+      # サードパーティのActionはコミットSHAで固定（Dependabotが更新します）
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Show PDF engine version
+        # MuPDF本体の脆弱性は pip-audit / Dependabot アラートに出ないことが多いので、
+        # ここに出るMuPDFのバージョンをArtifexのリリースノートと突き合わせて確認する
+        run: python -c "import pdf_splitter; print(pdf_splitter.mupdf_version())"
+
+      - name: Smoke tests
+        run: python -m pytest -v tests
+
+      - name: Vulnerability audit (pip-audit)
+        run: python -m pip_audit -r requirements.txt

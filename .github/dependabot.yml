@@ -1,6 +1,6 @@
 version: 2
 updates:
-  # requirements.txt の Python パッケージ
+  # requirements*.txt の Python パッケージ
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
@@ -8,13 +8,27 @@ updates:
       day: "monday"
       time: "09:00"
       timezone: "Asia/Tokyo"
+    # 公開直後の悪性リリースを避けるため3日待つ（セキュリティ更新は待たずに来ます）
+    cooldown:
+      default-days: 3
+    groups:
+      # PyMuPDF と PyQt6 はアプリ本体。まとめて1つのPRにする
+      runtime:
+        patterns:
+          - "pymupdf"
+          - "PyQt6*"
+      dev-tools:
+        patterns:
+          - "pytest"
+          - "pip-audit"
+          - "pyinstaller"
     open-pull-requests-limit: 5
     assignees:
       - "leantechlibrary-coder"
     labels:
       - "dependencies"
 
-  # GitHub Actions のワークフロー（ビルド用ワークフローを追加した後に有効になります）
+  # GitHub Actions のワークフロー（SHA固定のActionを更新）
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
@@ -22,6 +36,8 @@ updates:
       day: "monday"
       time: "09:00"
       timezone: "Asia/Tokyo"
+    cooldown:
+      default-days: 3
     assignees:
       - "leantechlibrary-coder"
     labels:
