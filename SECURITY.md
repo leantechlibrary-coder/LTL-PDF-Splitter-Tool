@@ -15,7 +15,6 @@ GitHubの **Private vulnerability reporting** からご連絡ください。
 
 ## 依存ライブラリについて
 
-PDFの解析には PyMuPDF（MuPDF）を使用しています。MuPDF の脆弱性は
-Dependabot アラートや pip-audit に表示されないことがあるため、
-本リポジトリでは PyMuPDF を常に最新版へ更新する方針をとっています。
+PDFの解析には PyMuPDF（MuPDF）を使用しています。更新終了に伴い、
+依存ライブラリの自動更新（Dependabot）も停止しています。
 アプリの「About」画面で、使用中の PyMuPDF / MuPDF のバージョンを確認できます。

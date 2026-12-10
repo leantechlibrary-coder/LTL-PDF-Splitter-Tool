@@ -1,4 +1,4 @@
-# テスト・脆弱性チェック用（CIで使用。Dependabotが更新PRを作成します）
+# テスト・脆弱性チェック用（CIで使用）
 -r requirements.txt
 pytest==9.2.0
 pip-audit==2.10.1
