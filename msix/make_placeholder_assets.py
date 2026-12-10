@@ -8,7 +8,6 @@ SIZES = {
     "Square150x150Logo.png": (150, 150),
     "Square44x44Logo.png": (44, 44),
     "StoreLogo.png": (50, 50),
-    "Wide310x150Logo.png": (310, 150),
 }
 
 out = Path(sys.argv[1])

@@ -82,7 +82,7 @@ jobs:
           # アイコン：msix/Assets にあればそれを使い、無ければ仮アイコンを作る
           New-Item -ItemType Directory -Force "$root\Assets" | Out-Null
           if (Test-Path msix\Assets) { Copy-Item msix\Assets\*.png "$root\Assets\" }
-          $need = "Square150x150Logo.png","Square44x44Logo.png","StoreLogo.png","Wide310x150Logo.png"
+          $need = "Square150x150Logo.png","Square44x44Logo.png","StoreLogo.png"
           $missing = $need | Where-Object { -not (Test-Path "$root\Assets\$_") }
           if ($missing) {
             Write-Host "::warning::msix/Assets に $($missing -join ', ') が無いため仮アイコンを使いました。Store提出前に本物の画像を入れてください。"
