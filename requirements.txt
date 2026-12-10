@@ -1,0 +1,6 @@
+# 実行・ビルドに必要なPythonパッケージ（Dependabotが更新PRを作成します）
+PyMuPDF==2.2
+PyQt6==6.12.1
+
+# ビルド（exe化）用
+pyinstaller==6.22.3

@@ -1,7 +1,7 @@
 import sys
 import os
 from pathlib import Path
-import fitz  # PyMuPDF
+import pymupdf  # PyMuPDF
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QScrollArea, QLabel, QFileDialog, QMessageBox,
@@ -560,7 +560,7 @@ class PDFSplitterWindow(QMainWindow):
             
             # 指定されたサイズでレンダリング
             zoom = size / page.rect.width
-            mat = fitz.Matrix(zoom, zoom)
+            mat = pymupdf.Matrix(zoom, zoom)
             pix = page.get_pixmap(matrix=mat)
             
             # QPixmapに変換
@@ -615,7 +615,7 @@ class PDFSplitterWindow(QMainWindow):
             
             # PDFを開く
             self.pdf_path = file_path
-            self.pdf_document = fitz.open(file_path)
+            self.pdf_document = pymupdf.open(file_path)
             
             self.status_bar.showMessage(f"読み込み中... {self.pdf_document.page_count}ページ")
             QApplication.processEvents()
@@ -630,7 +630,7 @@ class PDFSplitterWindow(QMainWindow):
                 
                 # 指定されたサイズでレンダリング
                 zoom = size / page.rect.width
-                mat = fitz.Matrix(zoom, zoom)
+                mat = pymupdf.Matrix(zoom, zoom)
                 pix = page.get_pixmap(matrix=mat)
                 
                 # QPixmapに変換
@@ -737,7 +737,7 @@ class PDFSplitterWindow(QMainWindow):
                 output_path = output_dir / f"{base_name}_{i:03d}.pdf"
                 
                 # 新しいPDFを作成
-                new_pdf = fitz.open()
+                new_pdf = pymupdf.open()
                 new_pdf.insert_pdf(self.pdf_document, from_page=start, to_page=end)
                 new_pdf.save(output_path)
                 new_pdf.close()

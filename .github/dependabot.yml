@@ -1,0 +1,28 @@
+version: 2
+updates:
+  # requirements.txt の Python パッケージ
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Tokyo"
+    open-pull-requests-limit: 5
+    assignees:
+      - "leantechlibrary-coder"
+    labels:
+      - "dependencies"
+
+  # GitHub Actions のワークフロー（ビルド用ワークフローを追加した後に有効になります）
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Tokyo"
+    assignees:
+      - "leantechlibrary-coder"
+    labels:
+      - "dependencies"
