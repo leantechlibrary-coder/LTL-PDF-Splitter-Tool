@@ -37,8 +37,10 @@ jobs:
         # ここに出るMuPDFのバージョンをArtifexのリリースノートと突き合わせて確認する
         run: python -c "import pdf_splitter; print(pdf_splitter.mupdf_version())"
 
-      - name: Smoke tests
-        run: python -m pytest -v tests
+      # 中身は scripts/check.sh（手元と同じチェック）
+      - name: Smoke tests (scripts/check.sh)
+        shell: bash
+        run: bash scripts/check.sh
 
       - name: Vulnerability audit (pip-audit)
         run: python -m pip_audit -r requirements.txt
